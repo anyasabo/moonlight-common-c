@@ -83,8 +83,14 @@ jobs:
           cmake ${{ matrix.cmake_args }} -DCMAKE_BUILD_TYPE=Debug -B build_debug -S .
           cmake --build build_debug --config Debug
 
+      - name: Test Debug
+        run: ctest --test-dir build_debug -C Debug --output-on-failure --timeout 120
+
       - name: Build Release
         run: |
           mkdir build_release
           cmake ${{ matrix.cmake_args }} -DCMAKE_BUILD_TYPE=Release -B build_release -S .
           cmake --build build_release --config Release
+
+      - name: Test Release
+        run: ctest --test-dir build_release -C Release --output-on-failure --timeout 120
