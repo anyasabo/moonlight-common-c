@@ -66,6 +66,10 @@ jobs:
             prebuild_cmd: sudo apt-get update && sudo apt-get install -y libmbedtls-dev libexpat1-dev
     runs-on: ${{ matrix.os }}
     name: Build
+    env:
+      # CMake ignores CC and CXX when they are empty, so jobs without cc/cxx keep their default compiler.
+      CC: ${{ matrix.cc }}
+      CXX: ${{ matrix.cxx }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
