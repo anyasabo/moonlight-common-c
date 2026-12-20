@@ -160,6 +160,8 @@ static bool queuePacket(PRTP_VIDEO_QUEUE queue, PRTPV_QUEUE_ENTRY newEntry, PRTP
     // FEC recovery packets are synthesized by us, so don't use them to determine OOS data
     if (!isFecRecovery) {
         if (outOfSequence) {
+            atomic_fetch_add_explicit(&queue->stats.packetCountOOS, 1, memory_order_relaxed);
+
             // This packet was received after a higher sequence number packet, so note that we
             // received an out of order packet to disable our speculative RFI recovery logic.
             queue->lastOosFramePresentationTimestamp = newEntry->presentationTimeUs;
@@ -446,7 +448,11 @@ cleanup_packets:
                 // it may be a legitimate part of the H.264 bytestream.
 
                 LC_ASSERT(isBefore16(rtpPacket->sequenceNumber, queue->bufferFirstParitySequenceNumber));
-                queuePacket(queue, queueEntry, rtpPacket, recoveredPacketLength, false, true);
+                // Count each recovered shard once, when the queue accepts it. A shard that
+                // fails the checks above is not queued, so a later decode tries it again.
+                if (queuePacket(queue, queueEntry, rtpPacket, recoveredPacketLength, false, true)) {
+                    atomic_fetch_add_explicit(&queue->stats.packetCountFecRecovered, 1, memory_order_relaxed);
+                }
             } else if (packets[i] != NULL) {
                 free(packets[i]);
             }
@@ -559,6 +565,7 @@ int RtpvAddPacket(PRTP_VIDEO_QUEUE queue, PRTP_PACKET packet, int length, PRTPV_
 
     if (length < dataOffset + (int)sizeof(NV_VIDEO_PACKET)) {
         // Reject packets that are too small to fit a NV_VIDEO_PACKET header
+        atomic_fetch_add_explicit(&queue->stats.packetCountInvalid, 1, memory_order_relaxed);
         return RTPF_RET_REJECTED;
     }
 
@@ -599,6 +606,12 @@ int RtpvAddPacket(PRTP_VIDEO_QUEUE queue, PRTP_PACKET packet, int length, PRTPV_
     if (queue->pendingFecBlockList.count == 0 || queue->currentFrameNumber != nvPacket->frameIndex ||
             queue->multiFecCurrentBlockNumber != fecCurrentBlockNumber) {
         if (queue->pendingFecBlockList.count != 0) {
+            // We received part of the previous FEC block, but not enough to recover it.
+            // Without parity, no recovery was possible, so that is not an FEC failure.
+            if (queue->bufferParityPackets > 0) {
+                atomic_fetch_add_explicit(&queue->stats.packetCountFecFailed, 1, memory_order_relaxed);
+            }
+
             // Report the final status of the FEC queue before dropping this frame
             reportFinalFrameFecStatus(queue);
 

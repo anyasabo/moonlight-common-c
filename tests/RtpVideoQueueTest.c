@@ -40,6 +40,10 @@ static int payloadMismatches;
 static uint16_t expectedBaseSequenceNumber;
 static uint8_t expectedPayloads[MAX_SHARDS][PAYLOAD_SIZE];
 
+// If not -1, buildFrame() leaves FLAG_CONTAINS_PIC_DATA off this data shard.
+// A recovery of that shard then fails the sanity checks of the queue.
+static int shardWithoutPicData = -1;
+
 // Stubs for VideoDepacketizer.c
 void queueRtpPacket(PRTPV_QUEUE_ENTRY queueEntry) {
     PRTP_PACKET packet = queueEntry->packet;
@@ -104,7 +108,7 @@ static void buildFrame(FEC_BLOCK* block, uint32_t frameIndex, uint16_t baseSeque
         int j;
 
         nvPacket->streamPacketIndex = LE32((uint32_t)i << 8);
-        nvPacket->flags = FLAG_CONTAINS_PIC_DATA;
+        nvPacket->flags = (i == shardWithoutPicData) ? 0 : FLAG_CONTAINS_PIC_DATA;
         if (i == 0) {
             nvPacket->flags |= FLAG_SOF;
         }
@@ -175,6 +179,7 @@ static void resetTest(PRTP_VIDEO_QUEUE queue) {
     submittedPackets = 0;
     lostFrameNotifications = 0;
     payloadMismatches = 0;
+    shardWithoutPicData = -1;
     RtpvInitializeQueue(queue);
 }
 
@@ -215,6 +220,150 @@ static void testRecoversLostDataShard(void) {
     RtpvCleanupQueue(&queue);
 }
 
+// A recovered data shard counts in packetCountFecRecovered.
+static void testStatsCountRecoveredShard(void) {
+    RTP_VIDEO_QUEUE queue;
+    RTP_VIDEO_STATS stats;
+    int i;
+
+    resetTest(&queue);
+    buildFrame(&block, 1, 100, 4, 50);
+    for (i = 0; i < block.dataShards + block.parityShards; i++) {
+        if (i != 1) {
+            sendShard(&queue, &block, i);
+        }
+    }
+
+    RtpvGetStats(&queue, &stats);
+    EXPECT_EQ(stats.packetCountFecRecovered, 1);
+    EXPECT_EQ(stats.packetCountFecFailed, 0);
+    EXPECT_EQ(stats.packetCountOOS, 0);
+    EXPECT_EQ(stats.packetCountInvalid, 0);
+
+    // These two count the shards that the FEC header announces, not the
+    // received ones. The FEC overhead display of moonlight-qt PR #1550 reads
+    // them, so this test keeps the meaning.
+    EXPECT_EQ(stats.packetCountVideo, 4);
+    EXPECT_EQ(stats.packetCountFec, 2);
+
+    RtpvCleanupQueue(&queue);
+}
+
+// A recovered shard that fails the sanity checks is not counted as recovered,
+// also when each later shard of the block runs the FEC decode again.
+static void testStatsDoNotCountCorruptRecovery(void) {
+    RTP_VIDEO_QUEUE queue;
+    RTP_VIDEO_STATS stats;
+    int i;
+
+    resetTest(&queue);
+    shardWithoutPicData = 2;
+    buildFrame(&block, 1, 100, 6, 50);
+    for (i = 0; i < block.dataShards + block.parityShards; i++) {
+        if (i != 2) {
+            sendShard(&queue, &block, i);
+        }
+    }
+    EXPECT_EQ(submittedPackets, 0);
+
+    RtpvGetStats(&queue, &stats);
+    EXPECT_EQ(stats.packetCountFecRecovered, 0);
+
+    RtpvCleanupQueue(&queue);
+}
+
+// A frame with no parity cannot use FEC, so a lost shard there is not an FEC
+// failure.
+static void testStatsDoNotCountFailureWithoutParity(void) {
+    RTP_VIDEO_QUEUE queue;
+    RTP_VIDEO_STATS stats;
+    int i;
+
+    resetTest(&queue);
+    buildFrame(&block, 1, 100, 4, 0);
+    EXPECT_EQ(block.parityShards, 0);
+    sendShard(&queue, &block, 0);
+    sendShard(&queue, &block, 1);
+
+    buildFrame(&block, 2, 104, 4, 0);
+    for (i = 0; i < block.dataShards; i++) {
+        sendShard(&queue, &block, i);
+    }
+    EXPECT_EQ(submittedPackets, 4);
+
+    RtpvGetStats(&queue, &stats);
+    EXPECT_EQ(stats.packetCountFecFailed, 0);
+
+    RtpvCleanupQueue(&queue);
+}
+
+// A block that does not get enough shards counts in packetCountFecFailed
+// when the next frame starts.
+static void testStatsCountFailedBlock(void) {
+    RTP_VIDEO_QUEUE queue;
+    RTP_VIDEO_STATS stats;
+    int i;
+
+    resetTest(&queue);
+    buildFrame(&block, 1, 100, 4, 50);
+    sendShard(&queue, &block, 0);
+    sendShard(&queue, &block, 3);
+    sendShard(&queue, &block, 4);
+    EXPECT_EQ(submittedPackets, 0);
+
+    // Debug builds (FEC_VALIDATION_MODE) need one more shard than the data
+    // shards, so send one parity shard too.
+    buildFrame(&block, 2, 106, 4, 50);
+    for (i = 0; i <= block.dataShards; i++) {
+        sendShard(&queue, &block, i);
+    }
+    EXPECT_EQ(submittedPackets, 4);
+
+    RtpvGetStats(&queue, &stats);
+    EXPECT_EQ(stats.packetCountFecFailed, 1);
+    EXPECT_EQ(stats.packetCountFecRecovered, 0);
+
+    RtpvCleanupQueue(&queue);
+}
+
+// A packet that arrives after a packet with a higher sequence number counts
+// in packetCountOOS.
+static void testStatsCountOutOfSequencePacket(void) {
+    RTP_VIDEO_QUEUE queue;
+    RTP_VIDEO_STATS stats;
+
+    resetTest(&queue);
+    buildFrame(&block, 1, 100, 4, 50);
+    sendShard(&queue, &block, 0);
+    sendShard(&queue, &block, 2);
+    sendShard(&queue, &block, 1);
+    sendShard(&queue, &block, 3);
+    sendShard(&queue, &block, 4);
+    EXPECT_EQ(submittedPackets, 4);
+    EXPECT_EQ(payloadMismatches, 0);
+
+    RtpvGetStats(&queue, &stats);
+    EXPECT_EQ(stats.packetCountOOS, 1);
+    EXPECT_EQ(stats.packetCountFecRecovered, 0);
+
+    RtpvCleanupQueue(&queue);
+}
+
+// A packet that is too small for the video header counts in packetCountInvalid.
+static void testStatsCountTooSmallPacket(void) {
+    RTP_VIDEO_QUEUE queue;
+    RTP_VIDEO_STATS stats;
+
+    resetTest(&queue);
+    buildFrame(&block, 1, 100, 4, 50);
+    EXPECT_EQ(sendBytes(&queue, block.buffers[0], DATA_OFFSET + (int)sizeof(NV_VIDEO_PACKET) - 1), RTPF_RET_REJECTED);
+
+    RtpvGetStats(&queue, &stats);
+    EXPECT_EQ(stats.packetCountInvalid, 1);
+
+    RtpvCleanupQueue(&queue);
+}
+
 int main(void) {
 #ifdef _MSC_VER
     // Write failed asserts to stderr. The default is a dialog, which blocks CI.
@@ -225,6 +374,12 @@ int main(void) {
 #endif
 
     testRecoversLostDataShard();
+    testStatsCountRecoveredShard();
+    testStatsDoNotCountCorruptRecovery();
+    testStatsCountFailedBlock();
+    testStatsDoNotCountFailureWithoutParity();
+    testStatsCountOutOfSequencePacket();
+    testStatsCountTooSmallPacket();
 
     if (failures != 0) {
         fprintf(stderr, "%d check(s) failed\n", failures);
