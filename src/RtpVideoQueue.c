@@ -453,6 +453,15 @@ cleanup_packets:
         }
     }
 
+    // Count the recovered data shards only after every recovered packet passed the
+    // checks above. If a check fails, ret is -1 and a later call decodes this block
+    // again. The synthetic drop of FEC_VALIDATION_MODE does not change receivedDataPackets.
+    if (ret == 0 && queue->bufferDataPackets != queue->receivedDataPackets) {
+        atomic_fetch_add_explicit(&queue->stats.packetCountFecRecovered,
+                                  queue->bufferDataPackets - queue->receivedDataPackets,
+                                  memory_order_relaxed);
+    }
+
 cleanup:
     reed_solomon_release(rs);
 
@@ -599,6 +608,12 @@ int RtpvAddPacket(PRTP_VIDEO_QUEUE queue, PRTP_PACKET packet, int length, PRTPV_
     if (queue->pendingFecBlockList.count == 0 || queue->currentFrameNumber != nvPacket->frameIndex ||
             queue->multiFecCurrentBlockNumber != fecCurrentBlockNumber) {
         if (queue->pendingFecBlockList.count != 0) {
+            // We tried to recover this FEC block, but too many of its packets were lost.
+            // A block with no parity (FEC disabled for this frame) had nothing to try.
+            if (queue->bufferParityPackets > 0) {
+                atomic_fetch_add_explicit(&queue->stats.packetCountFecFailed, 1, memory_order_relaxed);
+            }
+
             // Report the final status of the FEC queue before dropping this frame
             reportFinalFrameFecStatus(queue);
 
